@@ -16,7 +16,7 @@ SINGLE_BATTLE_TEST("Dragonize turns Normal-type moves into Dragon-type moves")
         TURN { MOVE(opponent, MOVE_TACKLE); }
     } SCENE {
         ANIMATION(ANIM_TYPE_MOVE, MOVE_TACKLE, opponent);
-        MESSAGE("It's not very effective...");
+        MESSAGE("It's super effective!");
     }
 }
 
