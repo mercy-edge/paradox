@@ -6011,6 +6011,21 @@ u32 AbilityBattleEffects(u32 caseID, u32 battler, u32 ability, u32 special, u32 
                 effect++;
             }
             break;
+        case ABILITY_SPICY_SPRAY:
+            if (!(gBattleStruct->moveResultFlags[gBattlerTarget] & MOVE_RESULT_NO_EFFECT)
+             && IsBattlerAlive(gBattlerAttacker)
+             && !gProtectStructs[gBattlerAttacker].confusionSelfDmg
+             && IsBattlerTurnDamaged(gBattlerTarget)
+             && CanBeBurned(gBattlerAttacker, GetBattlerAbility(gBattlerAttacker)))
+            {
+                gBattleScripting.moveEffect = MOVE_EFFECT_AFFECTS_USER | MOVE_EFFECT_BURN;
+                PREPARE_ABILITY_BUFFER(gBattleTextBuff1, gLastUsedAbility);
+                BattleScriptPushCursor();
+                gBattlescriptCurrInstr = BattleScript_AbilityStatusEffect;
+                gHitMarker |= HITMARKER_STATUS_ABILITY_EFFECT;
+                effect++;
+            }
+            break;
         case ABILITY_CUTE_CHARM:
             if (!(gBattleStruct->moveResultFlags[gBattlerTarget] & MOVE_RESULT_NO_EFFECT)
              && IsBattlerAlive(gBattlerAttacker)
@@ -8766,6 +8781,30 @@ bool32 IsMoveMakingContact(u32 move, u32 battlerAtk)
     }
 }
 
+static bool32 IsPiercingDrillProtectedHit(u32 battlerAtk, u32 battlerDef, u32 move)
+{
+    if (GetBattlerAbility(battlerAtk) != ABILITY_PIERCING_DRILL
+     || !IsMoveMakingContact(move, battlerAtk)
+     || IsBattleMoveStatus(move)
+     || MoveIgnoresProtect(move)
+     || gProtectStructs[battlerDef].maxGuarded)
+        return FALSE;
+
+    if (gProtectStructs[battlerDef].protected
+     || gProtectStructs[battlerDef].banefulBunkered
+     || gProtectStructs[battlerDef].burningBulwarked
+     || gProtectStructs[battlerDef].spikyShielded)
+        return TRUE;
+
+    if ((gProtectStructs[battlerDef].obstructed
+      || gProtectStructs[battlerDef].silkTrapped
+      || gProtectStructs[battlerDef].kingsShielded)
+     && !IsBattleMoveStatus(move))
+        return TRUE;
+
+    return FALSE;
+}
+
 bool32 IsBattlerProtected(u32 battlerAtk, u32 battlerDef, u32 move)
 {
     bool32 isProtected = FALSE;
@@ -8778,6 +8817,8 @@ bool32 IsBattlerProtected(u32 battlerAtk, u32 battlerDef, u32 move)
     else if (!gProtectStructs[battlerDef].maxGuarded // Max Guard cannot be bypassed by Unseen Fist
           && IsMoveMakingContact(move, battlerAtk)
           && GetBattlerAbility(battlerAtk) == ABILITY_UNSEEN_FIST)
+        isProtected = FALSE;
+    else if (IsPiercingDrillProtectedHit(battlerAtk, battlerDef, move))
         isProtected = FALSE;
     else if (gSideStatuses[GetBattlerSide(battlerDef)] & SIDE_STATUS_CRAFTY_SHIELD && IsBattleMoveStatus(move) && GetMoveEffect(move) != EFFECT_COACHING)
         isProtected = TRUE;
@@ -9120,7 +9161,7 @@ static inline u32 CalcMoveBasePower(struct DamageCalculationData *damageCalcData
             basePower *= 2;
         break;
     case EFFECT_WEATHER_BALL:
-        if (weather & B_WEATHER_ANY)
+        if (weather & B_WEATHER_ANY || IsBattlerUsingMoveAsIfSun(battlerAtk))
             basePower *= 2;
         break;
     case EFFECT_PURSUIT:
@@ -9348,7 +9389,8 @@ static inline u32 CalcMoveBasePowerAfterModifiers(struct DamageCalculationData *
             modifier = uq4_12_multiply(modifier, UQ_4_12(2.0));
         break;
     case EFFECT_SOLAR_BEAM:
-        if (IsBattlerWeatherAffected(battlerAtk, (B_WEATHER_HAIL | B_WEATHER_SANDSTORM | B_WEATHER_RAIN | B_WEATHER_SNOW | B_WEATHER_FOG)))
+        if (!IsBattlerUsingMoveAsIfSun(battlerAtk)
+         && IsBattlerWeatherAffected(battlerAtk, (B_WEATHER_HAIL | B_WEATHER_SANDSTORM | B_WEATHER_RAIN | B_WEATHER_SNOW | B_WEATHER_FOG)))
             modifier = uq4_12_multiply(modifier, UQ_4_12(0.5));
         break;
     case EFFECT_STOMPING_TANTRUM:
@@ -9471,6 +9513,10 @@ static inline u32 CalcMoveBasePowerAfterModifiers(struct DamageCalculationData *
         if (moveType == TYPE_FLYING && gBattleStruct->ateBoost[battlerAtk])
             modifier = uq4_12_multiply(modifier, UQ_4_12(1.2));
         break;
+    case ABILITY_DRAGONIZE:
+        if (moveType == TYPE_DRAGON && gBattleStruct->ateBoost[battlerAtk])
+            modifier = uq4_12_multiply(modifier, UQ_4_12(1.2));
+        break;
     case ABILITY_NORMALIZE:
         if (moveType == TYPE_NORMAL && gBattleStruct->ateBoost[battlerAtk])
             modifier = uq4_12_multiply(modifier, UQ_4_12(1.2));
@@ -9491,6 +9537,9 @@ static inline u32 CalcMoveBasePowerAfterModifiers(struct DamageCalculationData *
         modifier = uq4_12_multiply(modifier, GetSupremeOverlordModifier(battlerAtk));
         break;
     }
+
+    if (IsPiercingDrillProtectedHit(battlerAtk, battlerDef, move))
+        modifier = uq4_12_multiply(modifier, UQ_4_12(0.25));
 
     // field abilities
     if ((IsAbilityOnField(ABILITY_DARK_AURA) && moveType == TYPE_DARK)
@@ -10128,8 +10177,12 @@ static inline uq4_12_t GetSameTypeAttackBonusModifier(struct DamageCalculationDa
 // Utility Umbrella holders take normal damage from what would be rain- and sun-weakened attacks.
 static uq4_12_t GetWeatherDamageModifier(struct DamageCalculationData *damageCalcData, u32 holdEffectAtk, u32 holdEffectDef, u32 weather)
 {
+    u32 battlerAtk = damageCalcData->battlerAtk;
     u32 move = damageCalcData->move;
     u32 moveType = damageCalcData->moveType;
+
+    if (IsBattlerUsingMoveAsIfSun(battlerAtk))
+        weather = B_WEATHER_SUN_NORMAL;
 
     if (weather == B_WEATHER_NONE)
         return UQ_4_12(1.0);
@@ -11725,6 +11778,12 @@ bool32 IsBattlerWeatherAffected(u32 battler, u32 weatherFlags)
         return TRUE;
     }
     return FALSE;
+}
+
+bool32 IsBattlerUsingMoveAsIfSun(u32 battler)
+{
+    return GetBattlerAbility(battler) == ABILITY_MEGA_SOL
+        && GetBattlerHoldEffect(battler, TRUE) != HOLD_EFFECT_UTILITY_UMBRELLA;
 }
 
 // Gets move target before redirection effects etc. are applied
